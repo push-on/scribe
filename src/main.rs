@@ -99,7 +99,7 @@ fn models_dir(arg: &Option<PathBuf>) -> PathBuf {
         return m.into();
     }
     let exe = std::env::current_exe().unwrap_or_default();
-    exe.parent().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(r"D:\Code\Voice Models"))
+    exe.parent().and_then(|p| p.parent()).map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn local_exe() -> PathBuf {
