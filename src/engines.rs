@@ -14,14 +14,37 @@ pub struct Output {
     pub words: Vec<Seg>,
 }
 
+/// One HTTP agent for the whole run, so later requests reuse the open TLS connection.
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(3600)).build()
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(3600)).build()).clone()
 }
 
 // ---------------- Deepgram (Nova-3) ----------------
 
+/// Bangla mixed with English: the Bangla and English models run at the same time on the same audio, then
+/// mix::mix writes English words in English letters and adds English stretches the Bangla model dropped.
+/// Without the English pass (it failed), the plain Bangla transcript.
+pub fn deepgram_bangla(store: &Store, flac: &Path, log: &(dyn Fn(&str) + Sync)) -> Result<Output> {
+    let (bn, en) = std::thread::scope(|s| {
+        let en = s.spawn(|| deepgram(store, flac, Some("en"), log));
+        (deepgram(store, flac, Some("bn"), log), en.join())
+    });
+    let bn = bn?;
+    let en = match en {
+        Ok(Ok(en)) => en,
+        Ok(Err(e)) => {
+            log(&format!("English pass failed, English words stay in Bangla script: {e:#}"));
+            return Ok(bn);
+        }
+        Err(_) => return Ok(bn),
+    };
+    let words = crate::mix::mix(&bn.words, &en.words);
+    Ok(Output { model: "deepgram-nova-3 bn+en".into(), lang: Some("bn".into()), segments: segments_from_words(&words), words })
+}
+
 /// Tries each saved Deepgram key in order; moves on when a key is rejected, out of credit or rate limited.
-pub fn deepgram(store: &Store, flac: &Path, lang: Option<&str>, log: &dyn Fn(&str)) -> Result<Output> {
+pub fn deepgram(store: &Store, flac: &Path, lang: Option<&str>, log: &(dyn Fn(&str) + Sync)) -> Result<Output> {
     let keys = store.of("deepgram");
     if keys.is_empty() {
         bail!("no Deepgram key saved: run `scribe keys` and add one, or use -e gemini");
@@ -64,6 +87,7 @@ fn parse_deepgram(v: Value, lang: Option<&str>) -> Result<Output> {
             start: r2(w["start"].as_f64().unwrap_or(0.0)),
             end: r2(w["end"].as_f64().unwrap_or(0.0)),
             text: w["punctuated_word"].as_str().or(w["word"].as_str()).unwrap_or("").to_string(),
+            conf: w["confidence"].as_f64().unwrap_or(0.0),
         })
         .collect();
     let mut segments: Vec<Seg> = v["results"]["utterances"]
@@ -75,6 +99,7 @@ fn parse_deepgram(v: Value, lang: Option<&str>) -> Result<Output> {
             start: r2(u["start"].as_f64().unwrap_or(0.0)),
             end: r2(u["end"].as_f64().unwrap_or(0.0)),
             text: u["transcript"].as_str().unwrap_or("").trim().to_string(),
+            conf: u["confidence"].as_f64().unwrap_or(0.0),
         })
         .filter(|s| !s.text.is_empty())
         .collect();
@@ -187,7 +212,7 @@ fn gemini_with(k: &str, flac: &Path, lang: Option<&str>, duration: f64, log: &dy
             let cut = if count > 1 { (i + 1) as f64 * PART } else { f64::INFINITY };
             let offset = if count > 1 { from } else { 0.0 };
             for w in gemini_words(&v) {
-                let w = Seg { start: r2(w.start + offset), end: r2(w.end + offset), text: w.text };
+                let w = Seg { start: r2(w.start + offset), end: r2(w.end + offset), ..w };
                 if w.start >= from - 0.001 && w.start < cut {
                     words.push(w);
                 }
@@ -233,7 +258,7 @@ fn gemini_words(v: &Value) -> Vec<Seg> {
                     if let Some(t) = o.get("text").and_then(|t| t.as_str()) {
                         let s = o.get("start_offset").or(o.get("startOffset")).map(secs).unwrap_or(0.0);
                         let e = o.get("end_offset").or(o.get("endOffset")).map(secs).unwrap_or(s);
-                        out.push(Seg { start: s, end: e, text: t.trim().to_string() });
+                        out.push(Seg { start: s, end: e, text: t.trim().to_string(), conf: 0.0 });
                         return;
                     }
                 }

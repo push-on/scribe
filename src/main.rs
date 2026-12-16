@@ -6,6 +6,7 @@ mod clean;
 mod engines;
 mod keys;
 mod media;
+mod mix;
 mod out;
 mod web;
 
@@ -14,6 +15,7 @@ use clap::{Parser, ValueEnum};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Instant, UNIX_EPOCH};
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug)]
@@ -60,7 +62,7 @@ struct Args {
     /// What to print: auto, text, plain, json, srt, summary, none
     #[arg(short, long, default_value = "auto")]
     print: String,
-    /// Extra files besides .json: srt,vtt,txt,md
+    /// Extra files besides .json: srt,vtt (captions: 2 short lines, no punctuation), txt, md, caps (.caps.json for HyperFrames)
     #[arg(short, long)]
     save: Option<String>,
     /// Start time (HH:MM:SS[.ms], MM:SS or seconds)
@@ -172,81 +174,112 @@ fn transcribe(a: &Args, engine: Engine, lang: Option<String>, models: &Path) -> 
     let tag = format!("{engine:?}").to_lowercase();
     let tmp = std::env::temp_dir().join(format!("scribe-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
-    let mut failed = 0;
-    for (n, file) in files.iter().enumerate() {
-        let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "audio".into());
-        let base = a.out.join(format!("{stem}.{tag}"));
-        let name = file.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let res = (|| -> Result<(out::Transcript, bool)> {
-            let meta = std::fs::metadata(file)?;
-            let size = meta.len();
-            let mtime = meta.modified()?.duration_since(UNIX_EPOCH)?.as_secs();
-            if !a.force {
-                if let Ok(s) = std::fs::read_to_string(json_path(&base)) {
-                    // tolerate a BOM (Windows PowerShell 5.1 adds one when a transcript is edited and saved)
-                    if let Ok(t) = serde_json::from_str::<out::Transcript>(s.trim_start_matches('\u{feff}')) {
-                        if t.size == size && t.mtime == mtime && t.from == from && t.to == to && t.lang.is_some() == lang.is_some() {
-                            write_extras(&t, &base, &name, &save)?;
-                            return Ok((t, true));
-                        }
+    let failed = AtomicUsize::new(0);
+    let next = AtomicUsize::new(0);
+    // the work is mostly waiting on the cloud, so a few files go at once
+    std::thread::scope(|s| {
+        for _ in 0..files.len().min(4) {
+            s.spawn(|| loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                let Some(file) = files.get(n) else { break };
+                let name = file.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                match transcribe_one(a, engine, &lang, &store, &save, &tag, &tmp, from, to, n, files.len(), file, &log) {
+                    Ok((t, cached)) => report(&print, &name, &t, cached),
+                    Err(e) => {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("FAILED {name}: {e:#}");
                     }
                 }
-            }
-            log(&format!("[{}/{}] {name} -> {tag}", n + 1, files.len()));
-            let t0 = Instant::now();
-            let flac = tmp.join(format!("{n}.flac"));
-            let duration = media::to_flac(file, from, to, &flac)?;
-            let o = match engine {
-                Engine::Deepgram => engines::deepgram(&store, &flac, lang.as_deref(), &log),
-                Engine::Gemini => engines::gemini(&store, &flac, lang.as_deref(), duration, &log),
-                Engine::Local => unreachable!(),
-            };
-            let _ = std::fs::remove_file(&flac);
-            let o = o?;
-            let elapsed = t0.elapsed().as_secs_f64();
-            let t = out::Transcript {
-                file: file.canonicalize().unwrap_or(file.clone()).to_string_lossy().trim_start_matches(r"\\?\").to_string(),
-                model: o.model,
-                mode: tag.clone(),
-                lang: o.lang,
-                duration: out::r2(duration),
-                from,
-                to,
-                size,
-                mtime,
-                elapsed: (elapsed * 10.0).round() / 10.0,
-                speed_x: if elapsed > 0.0 { (duration / elapsed * 10.0).round() / 10.0 } else { 0.0 },
-                errors: 0,
-                segments: o.segments,
-                words: o.words,
-            };
-            std::fs::write(json_path(&base), serde_json::to_string_pretty(&t)?)?;
-            write_extras(&t, &base, &name, &save)?;
-            Ok((t, false))
-        })();
-        match res {
-            Ok((t, cached)) => match print.as_str() {
-                "text" => print!("{}", out::text(&t)),
-                "plain" => print!("{}", out::plain(&t)),
-                "srt" => print!("{}", out::srt(&t)),
-                "json" => println!("{}", serde_json::to_string_pretty(&t)?),
-                "summary" => println!(
-                    "{} {name}: {} segments, {:.0}s audio{}",
-                    if cached { "cached" } else { "ok" },
-                    t.segments.len(),
-                    t.duration,
-                    if cached { String::new() } else { format!(", {:.1}x", t.speed_x) }
-                ),
-                _ => {}
-            },
-            Err(e) => {
-                failed += 1;
-                eprintln!("FAILED {name}: {e:#}");
+            });
+        }
+    });
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(if failed.into_inner() > 0 { 2 } else { 0 })
+}
+
+fn report(print: &str, name: &str, t: &out::Transcript, cached: bool) {
+    match print {
+        "text" => print!("{}", out::text(t)),
+        "plain" => print!("{}", out::plain(t)),
+        "srt" => print!("{}", out::srt(t)),
+        "json" => println!("{}", serde_json::to_string_pretty(t).unwrap_or_default()),
+        "summary" => println!(
+            "{} {name}: {} segments, {:.0}s audio{}",
+            if cached { "cached" } else { "ok" },
+            t.segments.len(),
+            t.duration,
+            if cached { String::new() } else { format!(", {:.1}x", t.speed_x) }
+        ),
+        _ => {}
+    }
+}
+
+/// One file: the cached transcript when it still matches the file, else a fresh one.
+#[allow(clippy::too_many_arguments)]
+fn transcribe_one(
+    a: &Args,
+    engine: Engine,
+    lang: &Option<String>,
+    store: &keys::Store,
+    save: &[String],
+    tag: &str,
+    tmp: &Path,
+    from: f64,
+    to: Option<f64>,
+    n: usize,
+    count: usize,
+    file: &PathBuf,
+    log: &(dyn Fn(&str) + Sync),
+) -> Result<(out::Transcript, bool)> {
+    let stem = file.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "audio".into());
+    let base = a.out.join(format!("{stem}.{tag}"));
+    let name = file.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let meta = std::fs::metadata(file)?;
+    let size = meta.len();
+    let mtime = meta.modified()?.duration_since(UNIX_EPOCH)?.as_secs();
+    if !a.force {
+        if let Ok(s) = std::fs::read_to_string(json_path(&base)) {
+            // tolerate a BOM (Windows PowerShell 5.1 adds one when a transcript is edited and saved)
+            if let Ok(t) = serde_json::from_str::<out::Transcript>(s.trim_start_matches('\u{feff}')) {
+                if t.size == size && t.mtime == mtime && t.from == from && t.to == to && t.lang.is_some() == lang.is_some() {
+                    write_extras(&t, &base, &name, save)?;
+                    return Ok((t, true));
+                }
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&tmp);
-    Ok(if failed > 0 { 2 } else { 0 })
+    log(&format!("[{}/{count}] {name} -> {tag}", n + 1));
+    let t0 = Instant::now();
+    let flac = tmp.join(format!("{n}.flac"));
+    let duration = media::to_flac(file, from, to, &flac)?;
+    let o = match engine {
+        Engine::Deepgram if lang.as_deref().map_or(false, |l| l.starts_with("bn")) => engines::deepgram_bangla(store, &flac, log),
+        Engine::Deepgram => engines::deepgram(store, &flac, lang.as_deref(), log),
+        Engine::Gemini => engines::gemini(store, &flac, lang.as_deref(), duration, log),
+        Engine::Local => unreachable!(),
+    };
+    let _ = std::fs::remove_file(&flac);
+    let o = o?;
+    let elapsed = t0.elapsed().as_secs_f64();
+    let t = out::Transcript {
+        file: file.canonicalize().unwrap_or(file.clone()).to_string_lossy().trim_start_matches(r"\\?\").to_string(),
+        model: o.model,
+        mode: tag.to_string(),
+        lang: o.lang,
+        duration: out::r2(duration),
+        from,
+        to,
+        size,
+        mtime,
+        elapsed: (elapsed * 10.0).round() / 10.0,
+        speed_x: if elapsed > 0.0 { (duration / elapsed * 10.0).round() / 10.0 } else { 0.0 },
+        errors: 0,
+        segments: o.segments,
+        words: o.words,
+    };
+    std::fs::write(json_path(&base), serde_json::to_string_pretty(&t)?)?;
+    write_extras(&t, &base, &name, save)?;
+    Ok((t, false))
 }
 
 fn json_path(base: &Path) -> PathBuf {
@@ -255,14 +288,15 @@ fn json_path(base: &Path) -> PathBuf {
 
 fn write_extras(t: &out::Transcript, base: &Path, name: &str, save: &[String]) -> Result<()> {
     for s in save {
-        let body = match s.as_str() {
-            "srt" => out::srt(t),
-            "vtt" => out::vtt(t),
-            "txt" => out::text(t),
-            "md" => out::md(t, name),
+        let (body, ext) = match s.as_str() {
+            "srt" => (out::srt(t), "srt"),
+            "vtt" => (out::vtt(t), "vtt"),
+            "txt" => (out::text(t), "txt"),
+            "md" => (out::md(t, name), "md"),
+            "caps" => (out::caps(t), "caps.json"),
             other => bail!("unknown --save format: {other}"),
         };
-        std::fs::write(format!("{}.{s}", base.display()), body)?;
+        std::fs::write(format!("{}.{ext}", base.display()), body)?;
     }
     Ok(())
 }

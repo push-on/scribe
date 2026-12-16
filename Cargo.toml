@@ -1,6 +1,6 @@
 [package]
 name = "scribe"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 description = "Transcription front end: local Parakeet/Canary (scribe-local.exe), Deepgram and Gemini"
 
@@ -13,8 +13,10 @@ ureq = { version = "2", features = ["json"] }
 tiny_http = "0.12"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_UI_Shell"] }
 
+# scribe waits on ffmpeg, the network and scribe-local, never on its own code: build for size
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"
