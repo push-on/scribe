@@ -1,7 +1,7 @@
 //! scribe 2: one command for every transcription engine.
 //!   local   Parakeet / Canary through scribe-local.exe (scribe 1.x, unchanged, offline)
 //!   deepgram, gemini  cloud, with keys from `scribe keys` (Deepgram is the default for Bangla)
-//! After every run a background `scribe clean` keeps the models folder's cache under 8 GB.
+//! After every run a background `scribe clean` keeps the models folder's cache under 2 GB.
 mod clean;
 mod engines;
 mod keys;
@@ -33,7 +33,7 @@ enum Engine {
     name = "scribe",
     version,
     about = "Transcription: local Parakeet/Canary, Deepgram, Gemini. Output lands in ./transcripts and is cached.",
-    after_help = "Keys: `scribe keys` opens the key window; `scribe keys list|import|test|add|remove` from the command line.\nBangla: `scribe -l bn clip.mp4` (Deepgram).\nSpace: `scribe clean` keeps the models folder's cache under 8 GB; it also runs in the background after every run."
+    after_help = "Keys: `scribe keys` opens the key window; `scribe keys list|import|test|add|remove` from the command line.\nBangla: `scribe -l bn clip.mp4` (Deepgram).\nSpace: `scribe clean` keeps the models folder's cache under 2 GB; it also runs in the background after every run."
 )]
 struct Args {
     /// Media files or folders (folders are scanned recursively)

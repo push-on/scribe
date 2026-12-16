@@ -1,13 +1,13 @@
 //! Keeps the models folder small. `scribe clean` runs it, and every transcription run starts it in the background.
 //!   <models>\cache   the shared cache (earshot's decoded audio and embeddings, model downloads under hf\).
-//!                    Files unused for 30 days go first, then the least recently used until the folder is under 8 GB.
-//!                    Model weights (cache\hf) count toward the 8 GB but are never deleted.
+//!                    Files unused for 30 days go first, then the least recently used until the folder is under 2 GB.
+//!                    Model weights (cache\hf, about 1.1 GB) count toward the 2 GB but are never deleted.
 //!   %TEMP%\scribe-*  work folders of runs that were stopped, once they are a day old.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
-pub const CAP: u64 = 8 << 30;
+pub const CAP: u64 = 2 << 30;
 const MAX_AGE: Duration = Duration::from_secs(30 * 86_400);
 const TEMP_AGE: Duration = Duration::from_secs(86_400);
 

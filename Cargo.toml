@@ -1,6 +1,6 @@
 [package]
 name = "scribe"
-version = "2.2.0"
+version = "2.2.1"
 edition = "2021"
 description = "Transcription front end: local Parakeet/Canary (scribe-local.exe), Deepgram and Gemini"
 

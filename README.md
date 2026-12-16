@@ -11,7 +11,7 @@ One command for every transcription engine on this PC: local Parakeet/Canary (th
 | `src/media.rs` | finding media, ffmpeg to 16 kHz mono FLAC |
 | `src/keys.rs` | DPAPI key store |
 | `src/web.rs` | the key window's local server (127.0.0.1, per-session token) |
-| `src/clean.rs` | keeps `<models>\cache` under 8 GB, removes leftover temp folders |
+| `src/clean.rs` | keeps `<models>\cache` under 2 GB, removes leftover temp folders |
 | `ui/` | the key window: React + shadcn/ui, built to one file, `ui/dist/index.html`, which the exe embeds |
 
 ## Build
