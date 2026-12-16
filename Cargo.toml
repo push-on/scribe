@@ -1,8 +1,8 @@
 [package]
 name = "scribe"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
-description = "Transcription front end: local Parakeet/Canary (scribe-local.exe), local Whisper for Bangla, Deepgram and Gemini"
+description = "Transcription front end: local Parakeet/Canary (scribe-local.exe), Deepgram and Gemini"
 
 [dependencies]
 anyhow = "1"
@@ -10,8 +10,8 @@ clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", features = ["json"] }
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+tiny_http = "0.12"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_UI_Shell"] }
 
 [profile.release]
 opt-level = 3

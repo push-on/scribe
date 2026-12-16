@@ -44,8 +44,8 @@ pub fn parse_time(s: &str) -> Result<f64> {
     Ok(total)
 }
 
-/// Writes 16 kHz mono 16-bit WAV of [from, to) and returns its duration in seconds.
-pub fn to_wav(file: &Path, from: f64, to: Option<f64>, wav: &Path) -> Result<f64> {
+/// Writes 16 kHz mono FLAC of [from, to) in one ffmpeg pass and returns its duration in seconds.
+pub fn to_flac(file: &Path, from: f64, to: Option<f64>, flac: &Path) -> Result<f64> {
     let mut c = Command::new("ffmpeg");
     c.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
     if from > 0.0 {
@@ -54,30 +54,33 @@ pub fn to_wav(file: &Path, from: f64, to: Option<f64>, wav: &Path) -> Result<f64
     if let Some(t) = to {
         c.args(["-to", &format!("{t}")]);
     }
-    c.arg("-i").arg(file).args(["-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"]).arg(wav);
+    // 16-bit samples in 1024-sample frames: the same FLAC the old WAV -> FLAC route made. Left to itself, ffmpeg
+    // picks 24-bit for float sources (AAC, Opus) and the decoder's tiny frames as blocks: up to twice the upload.
+    c.arg("-i").arg(file).args(["-vn", "-ar", "16000", "-ac", "1", "-sample_fmt", "s16", "-c:a", "flac", "-frame_size", "1024"]).arg(flac);
     let out = c.stdin(Stdio::null()).output().map_err(|_| anyhow::anyhow!("ffmpeg not found on PATH"))?;
     if !out.status.success() {
         bail!("ffmpeg could not read the audio: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    let bytes = std::fs::metadata(wav)?.len();
-    let secs = (bytes.saturating_sub(78)) as f64 / 32000.0;
+    let secs = flac_seconds(flac)?;
     if secs < 0.1 {
         bail!("no audio in that range (is --from past the end of the file?)");
     }
     Ok(secs)
 }
 
-/// WAV -> FLAC (about half the upload size).
-pub fn to_flac(wav: &Path, flac: &Path) -> Result<()> {
-    let st = Command::new("ffmpeg")
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"])
-        .arg(wav)
-        .args(["-c:a", "flac"])
-        .arg(flac)
-        .stdin(Stdio::null())
-        .status()?;
-    if !st.success() {
-        bail!("ffmpeg could not make FLAC");
+/// Duration from the STREAMINFO block, which comes first: "fLaC", a 4-byte block header, then at byte 18
+/// 20 bits sample rate, 3 bits channels, 5 bits sample size, 36 bits total samples.
+fn flac_seconds(flac: &Path) -> Result<f64> {
+    use std::io::Read;
+    let mut h = [0u8; 26];
+    std::fs::File::open(flac)?.read_exact(&mut h)?;
+    if &h[..4] != b"fLaC" {
+        bail!("ffmpeg wrote no FLAC");
     }
-    Ok(())
+    let v = u64::from_be_bytes(h[18..26].try_into()?);
+    let rate = v >> 44;
+    if rate == 0 {
+        bail!("FLAC has no sample rate");
+    }
+    Ok((v & ((1 << 36) - 1)) as f64 / rate as f64)
 }

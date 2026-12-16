@@ -1,12 +1,13 @@
 //! scribe 2: one command for every transcription engine.
 //!   local   Parakeet / Canary through scribe-local.exe (scribe 1.x, unchanged, offline)
-//!   whisper whisper.cpp + large-v3 (offline; the default for Bangla)
-//!   deepgram, gemini  cloud, with keys from `scribe keys`
+//!   deepgram, gemini  cloud, with keys from `scribe keys` (Deepgram is the default for Bangla)
+//! After every run a background `scribe clean` keeps the models folder's cache under 8 GB.
+mod clean;
 mod engines;
-mod gui;
 mod keys;
 mod media;
 mod out;
+mod web;
 
 use anyhow::{bail, Result};
 use clap::{Parser, ValueEnum};
@@ -19,8 +20,6 @@ use std::time::{Instant, UNIX_EPOCH};
 enum Engine {
     /// Parakeet/Canary (scribe-local.exe), offline
     Local,
-    /// whisper.cpp large-v3, offline; Bangla fallback when no Deepgram key
-    Whisper,
     /// Deepgram Nova-3 (cloud, needs a key)
     Deepgram,
     /// Gemini 3.5 Transcribe (cloud, needs a key)
@@ -31,13 +30,13 @@ enum Engine {
 #[command(
     name = "scribe",
     version,
-    about = "Transcription: local Parakeet/Canary, local Whisper (Bangla), Deepgram, Gemini. Output lands in ./transcripts and is cached.",
-    after_help = "Keys: `scribe keys` opens the key window; `scribe keys list|import|test|add|remove` from the command line.\nBangla: `scribe -l bn clip.mp4` (Deepgram when a key is saved, else offline Whisper); `-e whisper` forces offline."
+    about = "Transcription: local Parakeet/Canary, Deepgram, Gemini. Output lands in ./transcripts and is cached.",
+    after_help = "Keys: `scribe keys` opens the key window; `scribe keys list|import|test|add|remove` from the command line.\nBangla: `scribe -l bn clip.mp4` (Deepgram).\nSpace: `scribe clean` keeps the models folder's cache under 8 GB; it also runs in the background after every run."
 )]
 struct Args {
     /// Media files or folders (folders are scanned recursively)
     inputs: Vec<PathBuf>,
-    /// Engine. Default: local; for --lang bn, deepgram when a key is saved, else whisper
+    /// Engine. Default: local; deepgram for --lang bn
     #[arg(short = 'e', long, value_enum)]
     engine: Option<Engine>,
     /// Shortcut for --engine deepgram
@@ -46,9 +45,6 @@ struct Args {
     /// Shortcut for --engine gemini
     #[arg(long)]
     gemini: bool,
-    /// Shortcut for --engine whisper
-    #[arg(long)]
-    whisper: bool,
     /// Local model choice: auto, accurate (Parakeet), fast (Canary)
     #[arg(short, long, default_value = "auto")]
     mode: String,
@@ -73,7 +69,7 @@ struct Args {
     /// End time
     #[arg(long)]
     to: Option<String>,
-    /// Language. Local Canary: en,de,es,fr. Whisper/Deepgram/Gemini: bn, en, ... or auto
+    /// Language. Local Canary: en,de,es,fr. Deepgram/Gemini: bn, en, ... or auto
     #[arg(short, long)]
     lang: Option<String>,
     /// Word timestamps in json (local accurate mode; Deepgram/Gemini always include them)
@@ -85,7 +81,7 @@ struct Args {
     /// Models folder (default: $SCRIBE_MODELS or the folder above scribe.exe)
     #[arg(long)]
     models: Option<PathBuf>,
-    /// Check ffmpeg, models, Whisper and keys
+    /// Check ffmpeg, models, keys and cache size
     #[arg(long)]
     doctor: bool,
     /// No progress on stderr
@@ -110,10 +106,10 @@ fn local_exe() -> PathBuf {
 
 fn main() {
     let raw: Vec<String> = std::env::args().collect();
-    let code = if raw.get(1).map(String::as_str) == Some("keys") {
-        keys_cmd(&raw[2..])
-    } else {
-        run(&raw)
+    let code = match raw.get(1).map(String::as_str) {
+        Some("keys") => keys_cmd(&raw[2..]),
+        Some("clean") => clean_cmd(&raw[2..]),
+        _ => run(&raw),
     };
     match code {
         Ok(c) => std::process::exit(c),
@@ -131,29 +127,28 @@ fn run(raw: &[String]) -> Result<i32> {
         Engine::Deepgram
     } else if a.gemini {
         Engine::Gemini
-    } else if a.whisper {
-        Engine::Whisper
     } else if let Some(e) = a.engine {
         e
     } else if lang.as_deref().map_or(false, |l| l.starts_with("bn")) {
-        // Deepgram handles Bangla mixed with English far better than Whisper; Whisper is the offline fallback.
-        let has_key = keys::Store::open(&models_dir(&a.models)).map_or(false, |s| !s.of("deepgram").is_empty());
-        if has_key { Engine::Deepgram } else { Engine::Whisper }
+        // Deepgram handles Bangla mixed with English well; Parakeet and Canary don't know Bangla.
+        Engine::Deepgram
     } else {
         Engine::Local
     };
 
-    if engine == Engine::Local || a.doctor {
+    let models = models_dir(&a.models);
+    if a.doctor {
         let code = forward_local(raw)?;
-        if !a.doctor {
-            return Ok(code);
-        }
-        doctor_extra(&models_dir(&a.models));
+        doctor_extra(&models);
         return Ok(code);
     }
+    let res = if engine == Engine::Local { forward_local(raw) } else { transcribe(&a, engine, lang, &models) };
+    clean::spawn_background(&models);
+    res
+}
 
-    let models = models_dir(&a.models);
-    let store = keys::Store::open(&models)?;
+fn transcribe(a: &Args, engine: Engine, lang: Option<String>, models: &Path) -> Result<i32> {
+    let store = keys::Store::open(models)?;
     let from = a.from.as_deref().map(media::parse_time).transpose()?.unwrap_or(0.0);
     let to = a.to.as_deref().map(media::parse_time).transpose()?;
     let files = media::collect(&a.inputs);
@@ -199,24 +194,15 @@ fn run(raw: &[String]) -> Result<i32> {
             }
             log(&format!("[{}/{}] {name} -> {tag}", n + 1, files.len()));
             let t0 = Instant::now();
-            let wav = tmp.join(format!("{n}.wav"));
-            let duration = media::to_wav(file, from, to, &wav)?;
+            let flac = tmp.join(format!("{n}.flac"));
+            let duration = media::to_flac(file, from, to, &flac)?;
             let o = match engine {
-                Engine::Whisper => engines::whisper(&models, &wav, lang.as_deref().unwrap_or("bn"), &tmp.join(format!("{n}.w")), quiet)?,
-                Engine::Deepgram | Engine::Gemini => {
-                    let flac = tmp.join(format!("{n}.flac"));
-                    media::to_flac(&wav, &flac)?;
-                    let r = if engine == Engine::Deepgram {
-                        engines::deepgram(&store, &flac, lang.as_deref(), &log)
-                    } else {
-                        engines::gemini(&store, &flac, lang.as_deref(), duration, &log)
-                    };
-                    let _ = std::fs::remove_file(&flac);
-                    r?
-                }
+                Engine::Deepgram => engines::deepgram(&store, &flac, lang.as_deref(), &log),
+                Engine::Gemini => engines::gemini(&store, &flac, lang.as_deref(), duration, &log),
                 Engine::Local => unreachable!(),
             };
-            let _ = std::fs::remove_file(&wav);
+            let _ = std::fs::remove_file(&flac);
+            let o = o?;
             let elapsed = t0.elapsed().as_secs_f64();
             let t = out::Transcript {
                 file: file.canonicalize().unwrap_or(file.clone()).to_string_lossy().trim_start_matches(r"\\?\").to_string(),
@@ -296,7 +282,7 @@ fn forward_local(raw: &[String]) -> Result<i32> {
         }
         match a.as_str() {
             "-e" | "--engine" => skip = true,
-            "--deepgram" | "--gemini" | "--whisper" => {}
+            "--deepgram" | "--gemini" => {}
             s if s.starts_with("--engine=") => {}
             _ => args.push(a.clone()),
         }
@@ -306,11 +292,8 @@ fn forward_local(raw: &[String]) -> Result<i32> {
 }
 
 fn doctor_extra(models: &Path) {
-    let w = models.join("whisper");
-    let ok = |b: bool| if b { "ok" } else { "MISSING" };
     println!("\n-- scribe 2 --");
-    println!("whisper-cli : {}", ok(w.join("bin/Release/whisper-cli.exe").exists()));
-    println!("large-v3    : {}", ok(w.join("ggml-large-v3.bin").exists()));
+    println!("cache       : {} of {} ({})", clean::gb(clean::cache_size(models)), clean::gb(clean::CAP), models.join("cache").display());
     match keys::Store::open(models) {
         Ok(s) => {
             for (id, name) in keys::PROVIDERS {
@@ -321,9 +304,21 @@ fn doctor_extra(models: &Path) {
     }
 }
 
-// ---------------- scribe keys ----------------
+/// Makes this process's stdin/stdout/stderr non-inheritable before it starts a program that may outlive it
+/// (the background clean, the browser). Otherwise that program holds a caller's output pipe open and the caller
+/// (a script reading scribe's output) waits for it to exit.
+pub(crate) fn seal_std_handles() {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    for h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe {
+            SetHandleInformation(GetStdHandle(h), HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+}
 
-fn keys_cmd(args: &[String]) -> Result<i32> {
+/// Splits `--models <dir>` off the arguments of `scribe keys` / `scribe clean`.
+fn split_models(args: &[String]) -> (PathBuf, Vec<&str>) {
     let mut models_arg = None;
     let mut rest = Vec::new();
     let mut it = args.iter();
@@ -334,10 +329,27 @@ fn keys_cmd(args: &[String]) -> Result<i32> {
             rest.push(a.as_str());
         }
     }
-    let models = models_dir(&models_arg);
+    (models_dir(&models_arg), rest)
+}
+
+// ---------------- scribe clean ----------------
+
+fn clean_cmd(args: &[String]) -> Result<i32> {
+    let (models, _) = split_models(args);
+    let r = clean::run(&models);
+    println!("cache  {} -> {} (limit {}), {} file(s) removed", clean::gb(r.before), clean::gb(r.after), clean::gb(clean::CAP), r.files);
+    println!("temp   {} leftover folder(s) removed", r.temp_dirs);
+    println!("freed  {}", clean::gb(r.freed));
+    Ok(0)
+}
+
+// ---------------- scribe keys ----------------
+
+fn keys_cmd(args: &[String]) -> Result<i32> {
+    let (models, rest) = split_models(args);
     match rest.as_slice() {
-        [] | ["menu"] | ["gui"] => {
-            gui::run(models)?;
+        [] | ["menu"] | ["gui"] | ["--no-open"] => {
+            web::run(models, rest != ["--no-open"])?;
             Ok(0)
         }
         ["list"] | ["list", "--json"] => {
@@ -408,7 +420,7 @@ fn keys_cmd(args: &[String]) -> Result<i32> {
             Ok(0)
         }
         _ => {
-            println!("scribe keys            open the key window\nscribe keys list       show saved keys (names and last 4 characters only)\nscribe keys import     copy keys from Auto Transcript Pro\nscribe keys test [p]   check keys still work\nscribe keys add <p> [name] < keyfile   add a key from stdin\nscribe keys remove <id>");
+            println!("scribe keys            open the key window (--no-open: only print its address)\nscribe keys list      show saved keys (names and last 4 characters only)\nscribe keys import     copy keys from Auto Transcript Pro\nscribe keys test [p]   check keys still work\nscribe keys add <p> [name] < keyfile   add a key from stdin\nscribe keys remove <id>");
             Ok(1)
         }
     }

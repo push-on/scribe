@@ -1,11 +1,10 @@
-//! Engines that scribe runs itself: local Whisper (Bangla), Deepgram and Gemini.
+//! Engines that scribe runs itself: Deepgram and Gemini.
 //! Parakeet and Canary stay in scribe-local.exe (scribe 1.x), which main.rs calls unchanged.
 use crate::keys::Store;
 use crate::out::{r2, segments_from_words, Seg};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub struct Output {
@@ -19,50 +18,13 @@ fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(20)).timeout_read(Duration::from_secs(3600)).build()
 }
 
-// ---------------- Whisper (whisper.cpp, offline) ----------------
-
-pub fn whisper(models: &Path, wav: &Path, lang: &str, tmp_base: &Path, quiet: bool) -> Result<Output> {
-    let dir = models.join("whisper");
-    let cli = dir.join("bin").join("Release").join("whisper-cli.exe");
-    let model = dir.join("ggml-large-v3.bin");
-    if !cli.exists() || !model.exists() {
-        bail!("Whisper is not installed in {}", dir.display());
-    }
-    let mut c = Command::new(&cli);
-    c.arg("-m").arg(&model).args(["-l", lang, "-oj", "-np"]).arg("-f").arg(wav).arg("-of").arg(tmp_base);
-    c.stdin(Stdio::null()).stdout(Stdio::null());
-    if quiet {
-        c.stderr(Stdio::null());
-    }
-    let st = c.status().context("could not start whisper-cli")?;
-    if !st.success() {
-        bail!("whisper-cli failed ({st})");
-    }
-    let jpath = std::path::PathBuf::from(format!("{}.json", tmp_base.display()));
-    let raw = std::fs::read(&jpath).context("whisper-cli wrote no output")?;
-    let _ = std::fs::remove_file(&jpath);
-    let v: Value = serde_json::from_slice(&raw)?;
-    let mut segments = Vec::new();
-    for s in v["transcription"].as_array().cloned().unwrap_or_default() {
-        let text = s["text"].as_str().unwrap_or("").trim().to_string();
-        if text.is_empty() {
-            continue;
-        }
-        let f = s["offsets"]["from"].as_f64().unwrap_or(0.0) / 1000.0;
-        let t = s["offsets"]["to"].as_f64().unwrap_or(0.0) / 1000.0;
-        segments.push(Seg { start: r2(f), end: r2(t), text });
-    }
-    let detected = v["result"]["language"].as_str().map(String::from);
-    Ok(Output { model: "whisper-large-v3".into(), lang: detected.or(Some(lang.into())), segments, words: vec![] })
-}
-
 // ---------------- Deepgram (Nova-3) ----------------
 
 /// Tries each saved Deepgram key in order; moves on when a key is rejected, out of credit or rate limited.
 pub fn deepgram(store: &Store, flac: &Path, lang: Option<&str>, log: &dyn Fn(&str)) -> Result<Output> {
     let keys = store.of("deepgram");
     if keys.is_empty() {
-        bail!("no Deepgram key saved: run `scribe keys` and add one");
+        bail!("no Deepgram key saved: run `scribe keys` and add one, or use -e gemini");
     }
     let body = std::fs::read(flac)?;
     let mut q = String::from("model=nova-3&smart_format=true&punctuate=true&utterances=true&utt_split=0.8&");
