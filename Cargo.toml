@@ -1,8 +1,8 @@
 [package]
 name = "scribe"
-version = "2.2.1"
+version = "2.4.0"
 edition = "2021"
-description = "Transcription front end: local Parakeet/Canary (scribe-local.exe), Deepgram and Gemini"
+description = "Transcription front end: WhisperX, local Parakeet/Canary (scribe-local.exe), Cohere Transcribe 2, Deepgram and Gemini"
 license = "MIT"
 repository = "https://github.com/push-on/scribe"
 
@@ -13,7 +13,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "2", features = ["json"] }
 tiny_http = "0.12"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_UI_Shell"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_UI_Shell"] }
 
 # scribe waits on ffmpeg, the network and scribe-local, never on its own code: build for size
 [profile.release]

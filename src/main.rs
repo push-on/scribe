@@ -1,8 +1,10 @@
 //! scribe 2: one command for every transcription engine.
 //!   local   Parakeet / Canary through scribe-local.exe (scribe 1.x, unchanged, offline)
+//!   cohere, cohere-nano  Cohere Transcribe 2, offline, through transcribe.cpp (cohere is the default)
 //!   deepgram, gemini  cloud, with keys from `scribe keys` (Deepgram is the default for Bangla)
 //! After every run a background `scribe clean` keeps the models folder's cache under 2 GB.
 mod clean;
+mod cohere;
 mod engines;
 mod keys;
 mod media;
@@ -23,6 +25,10 @@ use std::time::{Instant, UNIX_EPOCH};
 enum Engine {
     /// Parakeet/Canary (scribe-local.exe), offline
     Local,
+    /// Cohere Transcribe 2 (2B), offline, the default
+    Cohere,
+    /// Cohere Transcribe 2 Nano (450M), offline, smaller and faster
+    CohereNano,
     /// Whisper Large V3 with WhisperX word alignment, local
     #[value(name = "whisperx")]
     Whisperx,
@@ -32,17 +38,33 @@ enum Engine {
     Gemini,
 }
 
+impl Engine {
+    /// The engine's name on the command line and in output file names.
+    fn name(self) -> String {
+        self.to_possible_value().map(|v| v.get_name().to_string()).unwrap_or_default()
+    }
+
+    /// The Cohere model this engine runs, if it is one.
+    fn cohere(self) -> Option<&'static str> {
+        match self {
+            Engine::Cohere => Some(cohere::FULL),
+            Engine::CohereNano => Some(cohere::NANO),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "scribe",
     version,
-    about = "Transcription: local Parakeet/Canary, WhisperX, Deepgram, Gemini. Output lands in ./transcripts and is cached.",
+    about = "Transcription: local Parakeet/Canary, WhisperX, Cohere Transcribe 2, Deepgram, Gemini. Output lands in ./transcripts and is cached.",
     after_help = "Keys: `scribe keys` opens the key window; `scribe keys list|import|test|add|remove` from the command line.\nBangla: `scribe -l bn clip.mp4` (Deepgram).\nSpace: `scribe clean` keeps the models folder's cache under 2 GB; it also runs in the background after every run."
 )]
 struct Args {
     /// Media files or folders (folders are scanned recursively)
     inputs: Vec<PathBuf>,
-    /// Engine. Default: local; deepgram for --lang bn
+    /// Engine. Default: cohere; deepgram for --lang bn; local with --accurate, --fast or --mode
     #[arg(short = 'e', long, value_enum)]
     engine: Option<Engine>,
     /// Shortcut for --engine deepgram
@@ -51,13 +73,13 @@ struct Args {
     /// Shortcut for --engine gemini
     #[arg(long)]
     gemini: bool,
-    /// Local model choice: auto, accurate (Parakeet), fast (Canary)
-    #[arg(short, long, default_value = "auto")]
-    mode: String,
-    /// Shortcut for --mode fast
+    /// Use the local engine with: accurate (Parakeet), fast (Canary) or auto
+    #[arg(short, long)]
+    mode: Option<String>,
+    /// Canary. Shortcut for --mode fast
     #[arg(long)]
     fast: bool,
-    /// Shortcut for --mode accurate
+    /// Parakeet. Shortcut for --mode accurate
     #[arg(long)]
     accurate: bool,
     /// Output folder for transcripts
@@ -75,10 +97,10 @@ struct Args {
     /// End time
     #[arg(long)]
     to: Option<String>,
-    /// Language. Local Canary: en,de,es,fr. Deepgram/Gemini: bn, en, ... or auto
+    /// Language. Local Canary: en,de,es,fr. Cohere: 14 languages, detected when left out (no bn). Deepgram/Gemini: bn, en, ... or auto
     #[arg(short, long)]
     lang: Option<String>,
-    /// Word timestamps in json (local accurate mode; Deepgram/Gemini always include them)
+    /// Word timestamps in json (local accurate mode; the other engines always include them)
     #[arg(short, long)]
     words: bool,
     /// Re-transcribe even if a cached result exists
@@ -126,23 +148,30 @@ fn main() {
     }
 }
 
-fn run(raw: &[String]) -> Result<i32> {
-    let a = Args::parse_from(raw);
-    let lang = a.lang.as_deref().map(str::to_lowercase);
-    let engine = if a.deepgram {
+/// The engine for this run: the one asked for, else Deepgram for Bangla, else Cohere Transcribe 2.
+fn pick(a: &Args, lang: Option<&str>, cohere_installed: bool) -> Engine {
+    if a.deepgram {
         Engine::Deepgram
     } else if a.gemini {
         Engine::Gemini
     } else if let Some(e) = a.engine {
         e
-    } else if lang.as_deref().map_or(false, |l| l.starts_with("bn")) {
-        // Deepgram handles Bangla mixed with English well; Parakeet and Canary don't know Bangla.
+    } else if lang.map_or(false, |l| l.starts_with("bn")) {
+        // Default to the bilingual cloud merge only when no engine was selected.
         Engine::Deepgram
-    } else {
+    } else if a.accurate || a.fast || a.mode.is_some() || !cohere_installed || !cohere::knows(lang) {
+        // --accurate, --fast and --mode name a scribe-local model
         Engine::Local
-    };
+    } else {
+        Engine::Cohere
+    }
+}
 
+fn run(raw: &[String]) -> Result<i32> {
+    let a = Args::parse_from(raw);
+    let lang = a.lang.as_deref().map(str::to_lowercase);
     let models = models_dir(&a.models);
+    let engine = pick(&a, lang.as_deref(), cohere::installed(&models));
     if a.doctor {
         let code = if local_exe().is_file() { forward_local(raw)? } else { 0 };
         doctor_extra(&models);
@@ -175,14 +204,15 @@ fn transcribe(a: &Args, engine: Engine, lang: Option<String>, models: &Path) -> 
             eprintln!("{m}");
         }
     };
-    let tag = format!("{engine:?}").to_lowercase();
+    let tag = engine.name();
     let tmp = std::env::temp_dir().join(format!("scribe-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
     let failed = AtomicUsize::new(0);
     let next = AtomicUsize::new(0);
-    // the work is mostly waiting on the cloud, so a few files go at once
+    // cloud work is mostly waiting, so a few files go at once; a local model does one at a time
+    let workers = if engine == Engine::Whisperx || engine.cohere().is_some() { 1 } else { 4 };
     std::thread::scope(|s| {
-        for _ in 0..files.len().min(if engine == Engine::Whisperx { 1 } else { 4 }) {
+        for _ in 0..files.len().min(workers) {
             s.spawn(|| loop {
                 let n = next.fetch_add(1, Ordering::Relaxed);
                 let Some(file) = files.get(n) else { break };
@@ -197,6 +227,7 @@ fn transcribe(a: &Args, engine: Engine, lang: Option<String>, models: &Path) -> 
             });
         }
     });
+    cohere::close();
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(if failed.into_inner() > 0 { 2 } else { 0 })
 }
@@ -266,6 +297,7 @@ fn transcribe_one(
         Engine::Deepgram if lang.as_deref().map_or(false, |l| l.starts_with("bn")) => engines::deepgram_bangla(store, &flac, log),
         Engine::Deepgram => engines::deepgram(store, &flac, lang.as_deref(), log),
         Engine::Gemini => engines::gemini(store, &flac, lang.as_deref(), duration, log),
+        Engine::Cohere | Engine::CohereNano => cohere::transcribe(models, engine.cohere().unwrap_or_default(), &flac, lang.as_deref(), log),
         Engine::Whisperx => whisperx::transcribe(models, &flac, lang.as_deref(), log),
         Engine::Local => unreachable!(),
     };
@@ -339,6 +371,9 @@ fn forward_local(raw: &[String]) -> Result<i32> {
 fn doctor_extra(models: &Path) {
     whisperx::doctor(models);
     println!("\n-- scribe 2 --");
+    for (name, file) in [("cohere", cohere::model_file(models, cohere::FULL)), ("cohere-nano", cohere::model_file(models, cohere::NANO)), ("cohere-dll", cohere::dll())] {
+        println!("{name:<12}: {} ({})", if file.exists() { "installed" } else { "MISSING" }, file.display());
+    }
     println!("cache       : {} of {} ({})", clean::gb(clean::cache_size(models)), clean::gb(clean::CAP), models.join("cache").display());
     match keys::Store::open(models) {
         Ok(s) => {
@@ -469,5 +504,29 @@ fn keys_cmd(args: &[String]) -> Result<i32> {
             println!("scribe keys            open the key window (--no-open: only print its address)\nscribe keys list      show saved keys (names and last 4 characters only)\nscribe keys import     copy keys from Auto Transcript Pro\nscribe keys test [p]   check keys still work\nscribe keys add <p> [name] < keyfile   add a key from stdin\nscribe keys remove <id>");
             Ok(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_the_engine() {
+        let pick = |line: &str, installed| {
+            let a = Args::parse_from(line.split(' '));
+            super::pick(&a, a.lang.as_deref(), installed)
+        };
+        assert_eq!(pick("scribe a.mp4", true), Engine::Cohere);
+        assert_eq!(pick("scribe -w -l en a.mp4", true), Engine::Cohere);
+        assert_eq!(pick("scribe -l auto a.mp4", true), Engine::Cohere);
+        assert_eq!(pick("scribe -l bn a.mp4", true), Engine::Deepgram);
+        assert_eq!(pick("scribe -e whisperx -l bn a.mp4", true), Engine::Whisperx);
+        // naming a Parakeet or Canary mode, or a language Cohere doesn't know, stays with scribe-local
+        for line in ["scribe --accurate -w a.mp4", "scribe --fast a.mp4", "scribe -m auto a.mp4", "scribe -l sv a.mp4", "scribe --engine local --mode accurate a.mp4"] {
+            assert_eq!(pick(line, true), Engine::Local, "{line}");
+        }
+        assert_eq!(pick("scribe a.mp4", false), Engine::Local);
+        assert_eq!(pick("scribe -e cohere-nano a.mp4", true), Engine::CohereNano);
     }
 }

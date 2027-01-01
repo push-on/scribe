@@ -68,6 +68,20 @@ pub fn to_flac(file: &Path, from: f64, to: Option<f64>, flac: &Path) -> Result<f
     Ok(secs)
 }
 
+/// The samples of a FLAC that to_flac wrote, as 32-bit floats.
+pub fn pcm(flac: &Path) -> Result<Vec<f32>> {
+    let out = Command::new("ffmpeg")
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(flac)
+        .args(["-f", "f32le", "-"])
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        bail!("ffmpeg could not decode the audio: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+}
+
 /// Duration from the STREAMINFO block, which comes first: "fLaC", a 4-byte block header, then at byte 18
 /// 20 bits sample rate, 3 bits channels, 5 bits sample size, 36 bits total samples.
 fn flac_seconds(flac: &Path) -> Result<f64> {

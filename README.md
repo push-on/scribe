@@ -1,10 +1,12 @@
 # scribe 2
 
-One command for every transcription engine: WhisperX, local Parakeet/Canary (through `scribe-local.exe`), Deepgram and Gemini. Built for video editing, and for Bangla mixed with English in particular: English words come out in English letters (`workshopটা`, `online-এ`), and captions come out ready to use (2 short lines, no punctuation, or a `.caps.json` for HyperFrames).
+One command for every transcription engine: WhisperX, local Parakeet/Canary (through `scribe-local.exe`), Cohere Transcribe 2 (offline, through transcribe.cpp), Deepgram and Gemini. Built for video editing, and for Bangla mixed with English in particular: English words come out in English letters (`workshopটা`, `online-এ`), and captions come out ready to use (2 short lines, no punctuation, or a `.caps.json` for HyperFrames).
 
 ```powershell
-scribe -l bn -s srt,caps clip.mp4     # Bangla + English through Deepgram, with captions
-scribe --accurate -w clip.mp4         # offline, word timestamps
+scribe -e whisperx -l bn clip.mp4     # local Bengali with decoder word times
+scribe -l bn -s srt,caps clip.mp4     # uploads audio to Deepgram for mixed Bengali and English
+scribe clip.mp4                       # offline, Cohere Transcribe 2, 14 languages, word timestamps (-e cohere-nano: smaller, faster)
+scribe --accurate -w clip.mp4         # offline, Parakeet (--fast: Canary)
 scribe keys                           # paste API keys in a local window (stored encrypted for your Windows account)
 ```
 
@@ -14,6 +16,7 @@ scribe keys                           # paste API keys in a local window (stored
 |---|---|
 | `src/main.rs` | command line, the transcription loop (cloud files 4 at a time), `scribe keys` / `scribe clean` commands |
 | `src/engines.rs` | Deepgram (for Bangla: Bangla and English passes at once) and Gemini |
+| `src/cohere.rs` | Cohere Transcribe 2 and Nano: loads transcribe.cpp's DLL, graphics card first, CPU when that fails |
 | `src/mix.rs` | merges the Bangla and English passes: English words in English letters, Bangla endings kept |
 | `src/out.rs` | transcript JSON, captions (`cues`: 2-line breaks chosen over the whole transcript), srt/vtt/caps writers |
 | `src/media.rs` | finding media, ffmpeg to 16 kHz mono FLAC |
@@ -67,10 +70,14 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 Copy-Item target\release\scribe.exe ..\bin\scribe.exe
 ```
 
+The Cohere engines need two things that are not in this repo. Without them, plain `scribe` uses Parakeet/Canary:
+- `transcribe-cpp\` next to `scribe.exe`: the contents of `transcribe-native-0.6.0-windows-x86_64-cpu-vulkan.tar.gz` from the [transcribe.cpp 0.6.0 release](https://github.com/handy-computer/transcribe.cpp/releases/tag/v0.6.0). `src/cohere.rs` is written for that exact version.
+- the models, in the models folder: `cohere-transcribe-2.0\cohere-transcribe-2.0-Q8_0.gguf` ([download](https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf)) and `cohere-transcribe-2.0-nano\cohere-transcribe-2.0-nano-Q8_0.gguf` ([download](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf)).
+
 The release build is tuned for size (`opt-level = "z"`): scribe spends its time waiting on ffmpeg, the network and scribe-local, never on its own code.
 
 `target\` and `ui\node_modules\` are only needed while building; delete them afterwards to save space (about 0.5 GB).
 
 ## License
 
-MIT, see `LICENSE`. Models are not part of this repo and keep their own licenses: NVIDIA Parakeet and Canary (CC BY 4.0), Orukeet (CC BY-SA 4.0). Deepgram and Gemini are used through your own API keys.
+MIT, see `LICENSE`. Models are not part of this repo and keep their own licenses: NVIDIA Parakeet and Canary (CC BY 4.0), Orukeet (CC BY-SA 4.0), Cohere Transcribe 2 (Apache 2.0). transcribe.cpp is MIT. Deepgram and Gemini are used through your own API keys.
