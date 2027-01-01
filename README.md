@@ -1,6 +1,6 @@
 # scribe 2
 
-One command for every transcription engine: local Parakeet/Canary (through `scribe-local.exe`), Deepgram and Gemini. Built for video editing, and for Bangla mixed with English in particular: English words come out in English letters (`workshopটা`, `online-এ`), and captions come out ready to use (2 short lines, no punctuation, or a `.caps.json` for HyperFrames).
+One command for every transcription engine: WhisperX, local Parakeet/Canary (through `scribe-local.exe`), Deepgram and Gemini. Built for video editing, and for Bangla mixed with English in particular: English words come out in English letters (`workshopটা`, `online-এ`), and captions come out ready to use (2 short lines, no punctuation, or a `.caps.json` for HyperFrames).
 
 ```powershell
 scribe -l bn -s srt,caps clip.mp4     # Bangla + English through Deepgram, with captions
@@ -8,7 +8,7 @@ scribe --accurate -w clip.mp4         # offline, word timestamps
 scribe keys                           # paste API keys in a local window (stored encrypted for your Windows account)
 ```
 
-**Status:** Windows only for now, and the offline engines need `scribe-local.exe` next to `scribe.exe` (not in this repo yet). Next: running the local models inside scribe, a Mac build, and a one-line install.
+**Status:** Windows only for now, and Parakeet and Canary need `scribe-local.exe` next to `scribe.exe` (not in this repo yet). Next: running the local models inside scribe, a Mac build, and a one-line install.
 
 | File | What |
 |---|---|
@@ -21,6 +21,40 @@ scribe keys                           # paste API keys in a local window (stored
 | `src/web.rs` | the key window's local server (127.0.0.1, per-session token) |
 | `src/clean.rs` | keeps `<models>\cache` under 2 GB, removes leftover temp folders |
 | `ui/` | the key window: React + shadcn/ui, built to one file, `ui/dist/index.html`, which the exe embeds |
+
+## WhisperX on Windows
+
+Use `scribe -e whisperx -l en -s srt,vtt,caps clip.mp4` for English or
+`scribe -e whisperx -l bn -s srt,caps clip.mp4` for local Bengali.
+Omit `-l` to detect the language. **Bare `-l bn` still selects cloud Deepgram.**
+WhisperX runs without scribe-local.exe or cloud credentials. Scribe processes
+one file at a time to limit GPU memory and keeps the usual range, cache and
+export options. Use `--force` after changing model files.
+
+### One-time setup
+
+Build Scribe as described below. Install FFmpeg and uv, then run this from
+the models directory (the parent of the folder containing scribe.exe, or
+the directory passed to `--models`). Use `cpu` instead of `cu128` for CPU-only installations.
+
+```powershell
+uv venv --python 3.12 whisperx-venv
+$python = ".\whisperx-venv\Scripts\python.exe"
+uv pip install --python $python --torch-backend cu128 whisperx==3.7.9
+& $python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-large-v3', local_dir='whisperx-models/large-v3', allow_patterns=['*.json','model.bin'])"
+& $python -m nltk.downloader punkt_tab
+& $python -c "import whisperx; whisperx.load_align_model('en','cpu',model_dir='whisperx-models')"
+scribe --models . --doctor
+```
+
+The embedded Python worker uses Faster-Whisper Large V3 with voice activity
+detection, then WhisperX forced alignment. Audio stays local. First use of
+another supported language may download its alignment weights. After setup,
+English and Bengali work offline. A missing required model fails locally.
+The JSON `model` field reports the device and timing method. Bengali has no
+default WhisperX aligner in this version, so Scribe keeps the decoder's word
+times. It does the same if alignment loses words. Check cuts against speech.
+This engine does not label speakers or run Deepgram's bilingual merge.
 
 ## Build
 

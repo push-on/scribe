@@ -9,6 +9,7 @@ mod media;
 mod mix;
 mod out;
 mod web;
+mod whisperx;
 
 use anyhow::{bail, Result};
 use clap::{Parser, ValueEnum};
@@ -22,6 +23,9 @@ use std::time::{Instant, UNIX_EPOCH};
 enum Engine {
     /// Parakeet/Canary (scribe-local.exe), offline
     Local,
+    /// Whisper Large V3 with WhisperX word alignment, local
+    #[value(name = "whisperx")]
+    Whisperx,
     /// Deepgram Nova-3 (cloud, needs a key)
     Deepgram,
     /// Gemini 3.5 Transcribe (cloud, needs a key)
@@ -32,7 +36,7 @@ enum Engine {
 #[command(
     name = "scribe",
     version,
-    about = "Transcription: local Parakeet/Canary, Deepgram, Gemini. Output lands in ./transcripts and is cached.",
+    about = "Transcription: local Parakeet/Canary, WhisperX, Deepgram, Gemini. Output lands in ./transcripts and is cached.",
     after_help = "Keys: `scribe keys` opens the key window; `scribe keys list|import|test|add|remove` from the command line.\nBangla: `scribe -l bn clip.mp4` (Deepgram).\nSpace: `scribe clean` keeps the models folder's cache under 2 GB; it also runs in the background after every run."
 )]
 struct Args {
@@ -140,7 +144,7 @@ fn run(raw: &[String]) -> Result<i32> {
 
     let models = models_dir(&a.models);
     if a.doctor {
-        let code = forward_local(raw)?;
+        let code = if local_exe().is_file() { forward_local(raw)? } else { 0 };
         doctor_extra(&models);
         return Ok(code);
     }
@@ -178,12 +182,12 @@ fn transcribe(a: &Args, engine: Engine, lang: Option<String>, models: &Path) -> 
     let next = AtomicUsize::new(0);
     // the work is mostly waiting on the cloud, so a few files go at once
     std::thread::scope(|s| {
-        for _ in 0..files.len().min(4) {
+        for _ in 0..files.len().min(if engine == Engine::Whisperx { 1 } else { 4 }) {
             s.spawn(|| loop {
                 let n = next.fetch_add(1, Ordering::Relaxed);
                 let Some(file) = files.get(n) else { break };
                 let name = file.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-                match transcribe_one(a, engine, &lang, &store, &save, &tag, &tmp, from, to, n, files.len(), file, &log) {
+                match transcribe_one(a, engine, &lang, models, &store, &save, &tag, &tmp, from, to, n, files.len(), file, &log) {
                     Ok((t, cached)) => report(&print, &name, &t, cached),
                     Err(e) => {
                         failed.fetch_add(1, Ordering::Relaxed);
@@ -220,6 +224,7 @@ fn transcribe_one(
     a: &Args,
     engine: Engine,
     lang: &Option<String>,
+    models: &Path,
     store: &keys::Store,
     save: &[String],
     tag: &str,
@@ -241,7 +246,12 @@ fn transcribe_one(
         if let Ok(s) = std::fs::read_to_string(json_path(&base)) {
             // tolerate a BOM (Windows PowerShell 5.1 adds one when a transcript is edited and saved)
             if let Ok(t) = serde_json::from_str::<out::Transcript>(s.trim_start_matches('\u{feff}')) {
-                if t.size == size && t.mtime == mtime && t.from == from && t.to == to && t.lang.is_some() == lang.is_some() {
+                let same_request = if engine == Engine::Whisperx {
+                    whisperx::matches(&t, file, lang.as_deref())
+                } else {
+                    t.lang.is_some() == lang.is_some()
+                };
+                if t.size == size && t.mtime == mtime && t.from == from && t.to == to && same_request {
                     write_extras(&t, &base, &name, save)?;
                     return Ok((t, true));
                 }
@@ -256,6 +266,7 @@ fn transcribe_one(
         Engine::Deepgram if lang.as_deref().map_or(false, |l| l.starts_with("bn")) => engines::deepgram_bangla(store, &flac, log),
         Engine::Deepgram => engines::deepgram(store, &flac, lang.as_deref(), log),
         Engine::Gemini => engines::gemini(store, &flac, lang.as_deref(), duration, log),
+        Engine::Whisperx => whisperx::transcribe(models, &flac, lang.as_deref(), log),
         Engine::Local => unreachable!(),
     };
     let _ = std::fs::remove_file(&flac);
@@ -326,6 +337,7 @@ fn forward_local(raw: &[String]) -> Result<i32> {
 }
 
 fn doctor_extra(models: &Path) {
+    whisperx::doctor(models);
     println!("\n-- scribe 2 --");
     println!("cache       : {} of {} ({})", clean::gb(clean::cache_size(models)), clean::gb(clean::CAP), models.join("cache").display());
     match keys::Store::open(models) {
